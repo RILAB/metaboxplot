@@ -112,6 +112,9 @@ the input ranges do **not** need to match the analysis window (`--win`) size:
 - **Ranges spanning several windows** are split across them by overlap.
 - **Gaps** (bp covered by no range) count as **zero** for `--value`; a window
   with no coverage at all is skipped rather than plotted as zero.
+  With `--gaps missing`, uncovered bp are left out instead and the window value
+  is divided by its covered bp. Use this when a missing range means "no data"
+  (e.g. windowed π that is absent where nothing was callable), not a true zero.
 - **Overlapping ranges**: the input is assumed to be a proper, *non-overlapping*
   bedGraph. Overlapping intervals (e.g. crossover segments) must be flattened
   first so their per-bp densities **add** — this is how the example

@@ -18,6 +18,9 @@ width X:
     value = sum_i(density_i * overlap_i) / X
 with uncovered bp counted as zero (a window with no coverage at all is skipped,
 not zeroed). density_i is the column value (--value) or value/range_bp (--event).
+With --gaps missing, uncovered bp are treated as missing data instead: the
+divisor is the covered bp in the window, not X (use this when gaps mean "no
+data", e.g. windowed pi that is absent where nothing was callable).
 
 Values are summarised around gene edges (mean +-1 SE box per slot) in:
   * linear 5' / 3' flanks (windows of --win out to --flank-bp),
@@ -185,6 +188,11 @@ def parse_args():
     p.add_argument("--box-halfwidth-cm", type=float, default=None,
                    help="With --map: half-width (cM) of each far-field box "
                         "(default 0.00025).")
+    p.add_argument("--gaps", choices=["zero", "missing"], default="zero",
+                   help="How to treat bp covered by no bedGraph range: 'zero' (default) "
+                        "counts them as value 0 and divides by the full window width; "
+                        "'missing' leaves them out and divides by the covered bp. Use "
+                        "'missing' when absent ranges mean no data, not a true zero.")
     p.add_argument("--output", default="flank_metaplot.pdf",
                    help="Output figure path; the extension sets the format, e.g. .pdf / "
                         ".png / .svg (default flank_metaplot.pdf).")
@@ -506,6 +514,9 @@ def zarr(n):
 def region_vals(chrom, lo, hi, track):
     """Per-bin value for a set of [lo, hi) windows: integral(val)/width, gaps=0.
 
+    With track["gaps"] == "missing" the divisor is the covered bp instead of the
+    width, so uncovered bp are left out rather than counted as zero.
+
     Returns (values, ok) where ok masks windows with positive width and coverage.
     """
     lo = np.asarray(lo, dtype=np.float64); hi = np.asarray(hi, dtype=np.float64)
@@ -514,7 +525,8 @@ def region_vals(chrom, lo, hi, track):
     g = integrate(chrom, np.concatenate([lo, hi]), track["names"])
     cov = g["cov"][n:] - g["cov"][:n]
     valint = g["val"][n:] - g["val"][:n]
-    val = np.divide(valint, ext, out=np.full_like(ext, np.nan), where=ext > 0)
+    denom = cov if track.get("gaps", "zero") == "missing" else ext
+    val = np.divide(valint, denom, out=np.full_like(ext, np.nan), where=denom > 0)
     ok = (ext > 0) & (cov > 0)
     return val, ok
 
@@ -634,6 +646,7 @@ def main():
         stem = os.path.basename(beds[sp["bed"]]).split(".")[0]
         lab = opt(args.label, i) or f"{stem} col{sp['col']} ({sp['kind']})"
         tr.update(
+            gaps=args.gaps,
             label=lab,
             ylabel=opt(args.ylabel, i) or lab,
             color=opt(args.plot_color, i) or DEFAULT_COLORS[i % len(DEFAULT_COLORS)],

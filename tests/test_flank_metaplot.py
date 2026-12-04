@@ -35,6 +35,29 @@ def test_region_vals_value_mode_counts_gaps_as_zero_and_skips_empty_windows():
     assert np.isnan(vals[5])
 
 
+def test_region_vals_gaps_missing_divides_by_covered_bp():
+    chrom = _track(
+        [
+            ("chr1", 0, 10, 2.0),
+            ("chr1", 20, 30, 4.0),
+        ],
+        kind="value",
+    )
+    track = {"names": ["cov", "val"], "gaps": "missing"}
+
+    vals, ok = fm.region_vals(
+        chrom,
+        lo=np.array([0, 5, 10, 5, 20]),
+        hi=np.array([10, 15, 20, 25, 30]),
+        track=track,
+    )
+
+    # [5, 25) covers 5 bp at 2.0 and 5 bp at 4.0 -> 3.0 over the 10 covered bp
+    np.testing.assert_allclose(vals[[0, 1, 3, 4]], [2.0, 2.0, 3.0, 4.0])
+    assert ok.tolist() == [True, True, False, True, True]
+    assert np.isnan(vals[2])
+
+
 def test_region_vals_event_mode_returns_per_bp_density_over_full_window_width():
     chrom = _track(
         [

@@ -18,11 +18,20 @@ width X:
     value = sum_i(density_i * overlap_i) / X
 with uncovered bp counted as zero (a window with no coverage at all is skipped,
 not zeroed). density_i is the column value (--value) or value/range_bp (--event).
+With --gaps missing, uncovered bp are treated as missing data instead: the
+divisor is the covered bp in the window, not X (use this when gaps mean "no
+data", e.g. windowed pi that is absent where nothing was callable).
 
 Values are summarised around gene edges (mean +-1 SE box per slot) in:
   * linear 5' / 3' flanks (windows of --win out to --flank-bp),
   * the gene body (bins of --win from TSS and TTS, split at the gene midpoint),
   * optional far-field boxes at --box-dists (e.g. 10 / 50 / 100 kb).
+
+With --map (a genetic map BED: chrom start end cM_start cM_end, e.g. finemap),
+the flank windows and far-field boxes are placed at genetic distances (cM) from
+each gene edge instead of bp (--flank-cm, --win-cm, --box-dists-cm,
+--box-halfwidth-cm). Each cM window is converted to the bp stretch it spans and
+summarised exactly as above (per-bp average); gene-body bins stay in bp.
 
 Layout (left -> right, mirrored):
   [far boxes] | 5' flank | TSS |body| gap |body| TTS | 3' flank | [far boxes]
@@ -143,25 +152,47 @@ def parse_args():
                             "lower center", "upper center", "center", "none"],
                    help="Legend position (matplotlib loc), or 'none' to hide it "
                         "(default 'upper right').")
-    p.add_argument("--flank-bp", type=int, default=5000,
+    p.add_argument("--flank-bp", type=int, default=None,
                    help="Number of bp upstream and downstream of each gene to profile "
-                        "in the linear flanks (default 5000).")
+                        "in the linear flanks (default 5000). Not used with --map.")
     p.add_argument("--win", type=int, default=500,
                    help="Window/bin size in bp for the flank windows and gene-body bins "
-                        "(default 500).")
+                        "(default 500). With --map it sets only the gene-body bins.")
     p.add_argument("--body-bins", type=int, default=3,
                    help="Number of --win bins profiled inward from each of the TSS and "
                         "TTS into the gene body (default 3); the gene interior beyond "
                         "these bins (past the gene midpoint) is not sampled.")
-    p.add_argument("--box-dists", type=int, nargs="*", default=[10000, 50000, 100000],
+    p.add_argument("--box-dists", type=int, nargs="*", default=None,
                    help="Centre distances (bp) from the gene edge for the far-field "
                         "summary boxes, drawn on each side (default 10000 50000 100000). "
                         "Any number of distances may be given (sorted automatically); "
-                        "pass no values to disable the far-field boxes.")
-    p.add_argument("--box-halfwidth", type=int, default=250,
+                        "pass no values to disable the far-field boxes. Not used with --map.")
+    p.add_argument("--box-halfwidth", type=int, default=None,
                    help="Half-width (bp) of each far-field box: the box spans its centre "
                         "distance +- this many bp (default 250 = a 500bp window at that "
-                        "distance).")
+                        "distance). Not used with --map.")
+    p.add_argument("--map", default=None, metavar="BED",
+                   help="Genetic map BED: chrom start end cM_start cM_end [...] with "
+                        "cumulative cM at each segment's start and end (e.g. finemap_v5.bed). "
+                        "When given, flank windows and far-field boxes are measured in cM "
+                        "from the gene edge (--flank-cm, --win-cm, --box-dists-cm, "
+                        "--box-halfwidth-cm) instead of bp; gene-body bins stay in bp (--win).")
+    p.add_argument("--flank-cm", type=float, default=None,
+                   help="With --map: cM upstream and downstream of each gene to profile "
+                        "in the linear flanks (default 0.005).")
+    p.add_argument("--win-cm", type=float, default=None,
+                   help="With --map: flank window size in cM (default 0.0005).")
+    p.add_argument("--box-dists-cm", type=float, nargs="*", default=None,
+                   help="With --map: centre distances (cM) from the gene edge for the "
+                        "far-field boxes (default 0.01 0.05 0.1); pass no values to disable.")
+    p.add_argument("--box-halfwidth-cm", type=float, default=None,
+                   help="With --map: half-width (cM) of each far-field box "
+                        "(default 0.00025).")
+    p.add_argument("--gaps", choices=["zero", "missing"], default="zero",
+                   help="How to treat bp covered by no bedGraph range: 'zero' (default) "
+                        "counts them as value 0 and divides by the full window width; "
+                        "'missing' leaves them out and divides by the covered bp. Use "
+                        "'missing' when absent ranges mean no data, not a true zero.")
     p.add_argument("--output", default="flank_metaplot.pdf",
                    help="Output figure path; the extension sets the format, e.g. .pdf / "
                         ".png / .svg (default flank_metaplot.pdf).")
@@ -170,21 +201,60 @@ def parse_args():
     return p.parse_args()
 
 
+BP_DEFAULTS = {"flank_bp": 5000, "box_dists": [10000, 50000, 100000], "box_halfwidth": 250}
+CM_DEFAULTS = {"flank_cm": 0.005, "win_cm": 0.0005, "box_dists_cm": [0.01, 0.05, 0.1],
+               "box_halfwidth_cm": 0.00025}
+
+
 def validate_args(args):
+    """Check options and fill the defaults of whichever unit (bp or cM) is in use.
+
+    Sets args.flank, args.fwin, args.dists, args.halfwidth: the flank / far-field
+    geometry in the active unit (bp without --map, cM with it).
+    """
+    def flag(name):
+        return "--" + name.replace("_", "-")
+
+    if args.map is None:
+        given = [flag(k) for k in CM_DEFAULTS if getattr(args, k) is not None]
+        if given:
+            raise SystemExit(f"{', '.join(given)} require(s) --map (a genetic map in cM).")
+        defaults = BP_DEFAULTS
+    else:
+        ignored = [flag(k) for k in BP_DEFAULTS if getattr(args, k) is not None]
+        if ignored:
+            print(f"Warning: {', '.join(ignored)} ignored with --map; use the -cm options "
+                  "for flank and far-field distances.", file=sys.stderr)
+        defaults = CM_DEFAULTS
+    for k, v in defaults.items():
+        if getattr(args, k) is None:
+            setattr(args, k, list(v) if isinstance(v, list) else v)
+
     if args.win <= 0:
         raise SystemExit("--win must be greater than 0.")
-    if args.flank_bp <= 0:
-        raise SystemExit("--flank-bp must be greater than 0.")
-    if args.flank_bp < args.win:
-        raise SystemExit("--flank-bp must be at least --win so each flank has at least one bin.")
     if args.body_bins <= 0:
         raise SystemExit("--body-bins must be greater than 0.")
-    if args.box_halfwidth <= 0:
-        raise SystemExit("--box-halfwidth must be greater than 0.")
-    bad_box_dists = [d for d in args.box_dists if d < 0]
+    if args.map is None:
+        args.flank, args.fwin = args.flank_bp, args.win
+        args.dists, args.halfwidth = args.box_dists, args.box_halfwidth
+        names = ("--flank-bp", "--win", "--box-dists", "--box-halfwidth")
+    else:
+        args.flank, args.fwin = args.flank_cm, args.win_cm
+        args.dists, args.halfwidth = args.box_dists_cm, args.box_halfwidth_cm
+        names = ("--flank-cm", "--win-cm", "--box-dists-cm", "--box-halfwidth-cm")
+    f_opt, w_opt, d_opt, h_opt = names
+    if not np.isfinite(args.fwin) or args.fwin <= 0:
+        raise SystemExit(f"{w_opt} must be greater than 0.")
+    if not np.isfinite(args.flank) or args.flank <= 0:
+        raise SystemExit(f"{f_opt} must be greater than 0.")
+    if args.flank < args.fwin * (1 - 1e-9):
+        raise SystemExit(f"{f_opt} must be at least {w_opt} so each flank has at least one bin.")
+    if not np.isfinite(args.halfwidth) or args.halfwidth <= 0:
+        raise SystemExit(f"{h_opt} must be greater than 0.")
+    bad_box_dists = [d for d in args.dists if not np.isfinite(d) or d < 0]
     if bad_box_dists:
-        vals = " ".join(str(d) for d in bad_box_dists)
-        raise SystemExit(f"--box-dists must be 0 or greater; got: {vals}.")
+        vals = " ".join(f"{d:g}" for d in bad_box_dists)
+        raise SystemExit(f"{d_opt} must be 0 or greater; got: {vals}.")
 
 
 # ---------------------------------------------------------------- loading ----
@@ -311,6 +381,131 @@ def integrate(chrom, q, names):
     return out
 
 
+# ------------------------------------------------------------ genetic map ----
+def load_genetic_map(path):
+    """Load a genetic map BED into per-chromosome piecewise-linear bp -> cM knots.
+
+    Columns: chrom start end cM_start cM_end [...] (0-based half-open, e.g.
+    finemap_v5.bed). cM is linear within each segment; across a gap between
+    segments it is interpolated linearly from the previous cM_end to the next
+    cM_start (flat, i.e. zero rate, when they are equal). Positions outside the
+    first..last segment have no defined cM.
+    """
+    ncols = validate_bed_columns(path)
+    if ncols < 5:
+        raise SystemExit(f"--map needs at least 5 columns (chrom start end cM_start cM_end); "
+                         f"found {ncols}: {path}")
+    df = pd.read_csv(path, sep="\t", header=None, comment="#", skiprows=header_rows(path),
+                     usecols=[0, 1, 2, 3, 4])
+    df.columns = ["chr", "start", "end", "c0", "c1"]
+    df["chr"] = df["chr"].map(normalize_chrom_name)
+    for c in ("start", "end", "c0", "c1"):
+        df[c] = pd.to_numeric(df[c], errors="coerce")
+    df = df.dropna()
+    df = df[df["end"] > df["start"]]
+    tol = 1e-9
+    out = {}
+    for chrom, g in df.groupby("chr", sort=False):
+        g = g.sort_values("start", kind="mergesort")
+        s = g["start"].to_numpy(np.float64); e = g["end"].to_numpy(np.float64)
+        c0 = g["c0"].to_numpy(np.float64); c1 = g["c1"].to_numpy(np.float64)
+        bad = np.nonzero(s[1:] < e[:-1])[0]
+        if bad.size:
+            i = bad[0]
+            raise SystemExit(f"--map has overlapping segments on {chrom}: [{s[i]:.0f},{e[i]:.0f}) "
+                             f"overlaps [{s[i+1]:.0f},{e[i+1]:.0f}).")
+        xs = np.column_stack([s, e]).ravel()
+        ys = np.column_stack([c0, c1]).ravel()
+        drop = np.nonzero(np.diff(ys) < -tol)[0]
+        if drop.size:
+            i = drop[0]
+            raise SystemExit(f"--map cM decreases along {chrom} near bp {xs[i + 1]:.0f} "
+                             f"({ys[i]:g} -> {ys[i + 1]:g}); cM must be cumulative.")
+        same = np.nonzero((np.diff(xs) == 0) & (np.abs(np.diff(ys)) > tol))[0]
+        if same.size:
+            i = same[0]
+            raise SystemExit(f"--map cM jumps at {chrom}:{xs[i]:.0f} ({ys[i]:g} -> {ys[i + 1]:g}); "
+                             "abutting segments must share their cM value.")
+        keep = np.r_[True, np.diff(xs) > 0]           # merge knots shared by abutting segments
+        xs = xs[keep]; ys = np.maximum.accumulate(ys[keep])
+        out[chrom] = (xs, ys)
+    if not out:
+        raise SystemExit(f"--map has no usable segments: {path}")
+    return out
+
+
+def bp_to_cm(cmap, x):
+    """Cumulative cM at bp positions x (NaN outside the map's extent)."""
+    xs, ys = cmap
+    return np.interp(np.asarray(x, dtype=np.float64), xs, ys, left=np.nan, right=np.nan)
+
+
+def cm_to_bp(cmap, c, direction):
+    """bp position(s) at cumulative cM c, resolving flat (zero-rate) stretches
+    toward the gene: for direction 'right' (moving away from a gene toward higher
+    bp) the smallest x with cM(x) >= c; for 'left' the largest x with cM(x) <= c.
+    NaN where c lies beyond the map's extent in that direction.
+    """
+    xs, ys = cmap
+    c = np.asarray(c, dtype=np.float64)
+    n = len(xs)
+    if direction == "right":
+        k = np.searchsorted(ys, c, side="left")     # ys[k-1] < c <= ys[k]
+        beyond = k >= n
+        at_start = k == 0
+    else:
+        k = np.searchsorted(ys, c, side="right")    # ys[k-1] <= c < ys[k]
+        beyond = k == 0
+        at_start = k >= n
+    k0 = np.clip(k - 1, 0, n - 1); k1 = np.clip(k, 0, n - 1)
+    dy = ys[k1] - ys[k0]
+    frac = np.divide(c - ys[k0], dy, out=np.zeros_like(c), where=dy > 0)
+    x = xs[k0] + frac * (xs[k1] - xs[k0])
+    x = np.where(at_start, xs[0] if direction == "right" else xs[-1], x)
+    return np.where(beyond | np.isnan(c), np.nan, x)
+
+
+def finite_windows(lo, hi):
+    """Turn windows with an undefined (NaN) bound into empty [0, 0) windows."""
+    lo = np.array(lo, dtype=np.float64); hi = np.array(hi, dtype=np.float64)
+    bad = ~(np.isfinite(lo) & np.isfinite(hi))
+    lo[bad] = 0.0; hi[bad] = 0.0
+    return lo, hi
+
+
+def side_windows(edge, outward, lo_left, hi_right, d_in_fl, d_out_fl, d_in_bx, d_out_bx,
+                 cmap=None):
+    """[lo, hi) bp bounds for the flank windows and far-field boxes on one side of
+    a gene. d_* are distances from the edge (bp, or cM when cmap is given) of each
+    window's inner and outer bound. Windows are clipped at the neighbour-gene
+    midpoint (lo_left / hi_right); off-map cM windows come back empty.
+    """
+    if cmap is None:
+        if outward == "left":
+            to_bp = lambda d: edge - d
+        else:
+            to_bp = lambda d: edge + d
+    else:
+        ce = bp_to_cm(cmap, edge)
+        if outward == "left":
+            to_bp = lambda d: cm_to_bp(cmap, ce - d, "left")
+        else:
+            to_bp = lambda d: cm_to_bp(cmap, ce + d, "right")
+
+    def bounds(d_in, d_out):
+        inner = to_bp(d_in); outer = to_bp(d_out)
+        if cmap is not None:
+            # If the edge sits in a zero-rate stretch, a cM bound at distance >= 0
+            # can resolve to the far side of the edge, inside the gene; keep it outside.
+            clamped = np.minimum(inner, edge) if outward == "left" else np.maximum(inner, edge)
+            inner = np.where(np.asarray(d_in) >= 0, clamped, inner)
+        if outward == "left":
+            return finite_windows(np.maximum(outer, lo_left), inner)
+        return finite_windows(inner, np.minimum(outer, hi_right))
+
+    return bounds(d_in_fl, d_out_fl), bounds(d_in_bx, d_out_bx)
+
+
 # ------------------------------------------------------------ accumulators ----
 def zarr(n):
     return {"s": np.zeros(n), "q": np.zeros(n), "n": np.zeros(n, np.int64)}
@@ -318,6 +513,9 @@ def zarr(n):
 
 def region_vals(chrom, lo, hi, track):
     """Per-bin value for a set of [lo, hi) windows: integral(val)/width, gaps=0.
+
+    With track["gaps"] == "missing" the divisor is the covered bp instead of the
+    width, so uncovered bp are left out rather than counted as zero.
 
     Returns (values, ok) where ok masks windows with positive width and coverage.
     """
@@ -327,7 +525,8 @@ def region_vals(chrom, lo, hi, track):
     g = integrate(chrom, np.concatenate([lo, hi]), track["names"])
     cov = g["cov"][n:] - g["cov"][:n]
     valint = g["val"][n:] - g["val"][:n]
-    val = np.divide(valint, ext, out=np.full_like(ext, np.nan), where=ext > 0)
+    denom = cov if track.get("gaps", "zero") == "missing" else ext
+    val = np.divide(valint, denom, out=np.full_like(ext, np.nan), where=denom > 0)
     ok = (ext > 0) & (cov > 0)
     return val, ok
 
@@ -406,19 +605,25 @@ def main():
         if sp["col"] < 4:
             raise SystemExit("--value/--event columns must be 4 or greater.")
 
-    win = args.win
-    nflank = args.flank_bp // win
-    flank_extent = nflank * win          # actual bp profiled (flank_bp rounded down to a whole win)
-    if args.flank_bp % win:
-        print(f"Warning: --flank-bp {args.flank_bp} is not a multiple of --win {win}; "
-              f"flanks profiled to {flank_extent} bp (last {args.flank_bp % win} bp dropped).",
-              file=sys.stderr)
+    use_cm = args.map is not None
+    win = args.win                       # gene-body bin size (bp) in both modes
+    fwin = args.fwin                     # flank window size (bp, or cM with --map)
+    sfx, f_opt, w_opt, d_opt = (("cm", "--flank-cm", "--win-cm", "--box-dists-cm") if use_cm
+                                else ("bp", "--flank-bp", "--win", "--box-dists"))
+    # nflank = whole windows in the flank (tolerant of float cM values like 0.005/0.0005)
+    nflank = int(np.floor(args.flank / fwin + 1e-9))
+    flank_extent = nflank * fwin         # actual extent profiled (rounded down to a whole window)
+    if args.flank - flank_extent > 1e-9 * max(args.flank, 1.0):
+        print(f"Warning: {f_opt} {args.flank:g} is not a multiple of {w_opt} {fwin:g}; "
+              f"flanks profiled to {flank_extent:g} {sfx} "
+              f"(last {args.flank - flank_extent:g} {sfx} dropped).", file=sys.stderr)
     nbody = args.body_bins
-    box_d = np.array(sorted(set(args.box_dists)), dtype=np.float64)
-    if len(box_d) != len(args.box_dists):
-        print("Warning: duplicate --box-dists values ignored.", file=sys.stderr)
+    box_d = np.array(sorted(set(args.dists)), dtype=np.float64)
+    if len(box_d) != len(args.dists):
+        print(f"Warning: duplicate {d_opt} values ignored.", file=sys.stderr)
     nbox = len(box_d)
-    hw = args.box_halfwidth
+    hw = args.halfwidth
+    gmap = load_genetic_map(args.map) if use_cm else None
 
     bed_cols = {}
     for sp in series:
@@ -441,6 +646,7 @@ def main():
         stem = os.path.basename(beds[sp["bed"]]).split(".")[0]
         lab = opt(args.label, i) or f"{stem} col{sp['col']} ({sp['kind']})"
         tr.update(
+            gaps=args.gaps,
             label=lab,
             ylabel=opt(args.ylabel, i) or lab,
             color=opt(args.plot_color, i) or DEFAULT_COLORS[i % len(DEFAULT_COLORS)],
@@ -466,6 +672,16 @@ def main():
     for t in disjoint:
         print(f"Warning: no genes on any chromosome present in track '{t['label']}'.",
               file=sys.stderr)
+    if use_cm:
+        if gene_chroms.isdisjoint(gmap):
+            raise SystemExit(
+                "No genes share a chromosome with the --map genetic map. Gene chromosomes "
+                f"(e.g. {', '.join(sorted(gene_chroms)[:5])}) do not match map chromosomes "
+                f"(e.g. {', '.join(sorted(gmap)[:5])}).")
+        missing = sorted(gene_chroms - set(gmap))
+        if missing:
+            print(f"Warning: no genetic map for chromosome(s) {', '.join(missing)}; flank and "
+                  "far-field windows of genes there are skipped.", file=sys.stderr)
 
     genes["prev_end"] = np.int64(-1)
     genes["next_start"] = np.iinfo(np.int64).max
@@ -479,6 +695,10 @@ def main():
         genes.loc[sub.index, "next_start"] = ns
 
     bfl = np.arange(nflank); bbx = np.arange(nbox); bbd = np.arange(nbody)
+    # inner / outer distance of each flank window and far-field box from the edge
+    d_fl = (bfl * fwin, (bfl + 1) * fwin)
+    d_bx = (box_d - hw, box_d + hw)
+    off_map = 0                          # gene edges with no cM (outside the map's extent)
 
     for g in genes.itertuples(index=False):
         chrom = g.chr
@@ -496,22 +716,29 @@ def main():
             sides = [("up", ge, "right"), ("dn", gs, "left")]
             body_edges = [("tss", ge, "left"), ("tts", gs, "right")]
 
+        # flank / far-field window bounds (bp) are the same for every track
+        cmap = None
+        if use_cm:
+            cmap = gmap.get(chrom)
+            if cmap is not None:
+                off_map += int(np.isnan(bp_to_cm(cmap, [gs, ge])).sum())
+        windows = {}
+        for tag, edge, outward in sides:
+            if use_cm and cmap is None:
+                windows[tag] = None
+            else:
+                windows[tag] = side_windows(edge, outward, lo_left, hi_right,
+                                            *d_fl, *d_bx, cmap=cmap)
+
         for t in tracks:
             cd = t["chroms"].get(chrom)
             if cd is None:
                 continue
             # ---- flanks + far boxes (outward from each edge) ----
-            for tag, edge, outward in sides:
-                if outward == "left":
-                    fl_hi = edge - bfl * win
-                    fl_lo = np.maximum(edge - (bfl + 1) * win, lo_left)
-                    bx_hi = edge - (box_d - hw)
-                    bx_lo = np.maximum(edge - (box_d + hw), lo_left)
-                else:
-                    fl_lo = edge + bfl * win
-                    fl_hi = np.minimum(edge + (bfl + 1) * win, hi_right)
-                    bx_lo = edge + (box_d - hw)
-                    bx_hi = np.minimum(edge + (box_d + hw), hi_right)
+            for tag, _, _ in sides:
+                if windows[tag] is None:
+                    continue
+                (fl_lo, fl_hi), (bx_lo, bx_hi) = windows[tag]
                 if nflank:
                     val, ok = region_vals(cd, fl_lo, fl_hi, t)
                     acc_add(t["fl"][tag], bfl, val, ok)
@@ -528,6 +755,10 @@ def main():
                     lo = np.maximum(e_bp - (bbd + 1) * win, gene_mid)
                 val, ok = region_vals(cd, lo, hi, t)
                 acc_add(t["bd"][edge_name], bbd, val, ok)
+
+    if off_map:
+        print(f"Warning: {off_map} gene edge(s) lie outside the --map extent; their flank "
+              "and far-field windows are skipped.", file=sys.stderr)
 
     # Backstop: chromosomes matched but no window ever had coverage (e.g. genes
     # and bedGraph are on the same chroms but never overlap) -> still empty.
@@ -610,17 +841,26 @@ def main():
     # ticks
     def kb(v):
         return f"{v / 1000:g}kb"
+
+    def cm(v):
+        return f"{v:g} cM"
+    dist_fmt = cm if use_cm else kb
     xticks, xlabels = [], []
     for i in range(nbox - 1, -1, -1):
-        xticks.append(L["box_left"][i]); xlabels.append(kb(box_d[i]))
+        xticks.append(L["box_left"][i]); xlabels.append(dist_fmt(box_d[i]))
     xticks += [L["flank_up"][-1], L["x_tss"], L["x_tts"], L["flank_dn"][-1]]
-    xlabels += [f"-{kb(flank_extent)}", "TSS", "TTS", f"+{kb(flank_extent)}"]
+    xlabels += [f"-{dist_fmt(flank_extent)}", "TSS", "TTS", f"+{dist_fmt(flank_extent)}"]
     for i, dist in enumerate(box_d):
-        xticks.append(L["box_right"][i]); xlabels.append(kb(dist))
+        xticks.append(L["box_right"][i]); xlabels.append(dist_fmt(dist))
     ax_c.set_xticks(xticks); ax_c.set_xticklabels(xlabels, fontsize=8, rotation=40, ha="right")
-    box_note = (f"; far-field boxes at {' / '.join(kb(d) for d in box_d)}" if nbox else "")
-    ax_c.set_xlabel("Distance from gene edge: 5' / upstream (left), 3' / downstream (right). "
-                    f"{kb(win)} windows to ±{kb(flank_extent)}{box_note}")
+    box_note = (f"; far-field boxes at {' / '.join(dist_fmt(d) for d in box_d)}" if nbox else "")
+    if use_cm:
+        ax_c.set_xlabel("Genetic distance from gene edge: 5' / upstream (left), 3' / downstream "
+                        f"(right). {cm(fwin)} windows to ±{cm(flank_extent)}{box_note}; "
+                        f"gene-body bins {kb(win)}")
+    else:
+        ax_c.set_xlabel("Distance from gene edge: 5' / upstream (left), 3' / downstream (right). "
+                        f"{kb(win)} windows to ±{kb(flank_extent)}{box_note}")
     ax.set_xlim(-0.7, L["xmax"] + 0.7)
 
     fig.savefig(args.output, bbox_inches="tight")

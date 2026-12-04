@@ -112,10 +112,47 @@ the input ranges do **not** need to match the analysis window (`--win`) size:
 - **Ranges spanning several windows** are split across them by overlap.
 - **Gaps** (bp covered by no range) count as **zero** for `--value`; a window
   with no coverage at all is skipped rather than plotted as zero.
+  With `--gaps missing`, uncovered bp are left out instead and the window value
+  is divided by its covered bp. Use this when a missing range means "no data"
+  (e.g. windowed π that is absent where nothing was callable), not a true zero.
 - **Overlapping ranges**: the input is assumed to be a proper, *non-overlapping*
   bedGraph. Overlapping intervals (e.g. crossover segments) must be flattened
   first so their per-bp densities **add** — this is how the example
   `crossovers.bedGraph` event track was built from crossover segments.
+
+## Genetic distance (cM) instead of bp
+
+Pass a genetic map with `--map` to place the flank windows and far-field boxes at
+**genetic** distances from each gene edge instead of physical ones:
+
+```bash
+python flank_metaplot.py \
+  --gff genes.gff3 \
+  --bed pi.bedGraph --value 4 \
+  --map finemap_v5.bed \
+  --flank-cm 0.005 --win-cm 0.0005 --box-dists-cm 0.01 0.05 0.1 \
+  --output pi_cM.png
+```
+
+The map is a BED of cumulative genetic positions, `chrom  start  end  cM_start
+cM_end  […]`, as produced by [FineMap](https://github.com/rossibarra/finemap)
+(`finemap_v5.bed`; extra columns such as `cM_per_Mb` are ignored).
+
+- cM is linear within each segment. Across a gap between segments it is
+  interpolated from the previous `cM_end` to the next `cM_start`, so the gap is
+  flat (zero rate) when the two are equal.
+- Each cM window is converted to the bp stretch it spans and summarised exactly
+  as in bp mode, as the per-bp average over that stretch. Windows therefore cover
+  fewer bp where recombination is high and more where it is low.
+- Where an edge sits in a zero-rate stretch, the first window starts at the
+  gene edge and extends until the map accumulates `--win-cm`.
+- Windows are still clipped at the midpoint to the neighbouring gene. A window
+  that would run past either end of the map, or a gene on a chromosome the map
+  lacks, is skipped. The script warns with the number of affected gene edges.
+- **Gene-body bins stay in bp** (`--win`, `--body-bins`), because a typical gene
+  spans only a few thousandths of a cM.
+- With `--map`, `--flank-bp`, `--box-dists` and `--box-halfwidth` are ignored
+  (with a warning). The `-cm` options are an error without `--map`.
 
 ## Options
 
@@ -131,10 +168,15 @@ the input ranges do **not** need to match the analysis window (`--win`) size:
 | `--gene_color COLOR` | Colour of the bottom gene-count bars (default black). |
 | `--legend-loc LOC` | Legend position: `best`, `upper right` (default), `upper left`, `lower left`, `lower right`, `right`, `center left`, `center right`, `lower center`, `upper center`, `center`, or `none` to hide it. |
 | `--flank-bp N` | bp upstream and downstream of each gene profiled in the flanks (default 5000). |
-| `--win N` | Window/bin size in bp for flanks and body bins (default 500). |
+| `--win N` | Window/bin size in bp for flanks and body bins (default 500); with `--map`, body bins only. |
 | `--body-bins N` | Number of `--win` bins profiled inward from each of TSS and TTS (default 3); the interior past the gene midpoint is not sampled. |
 | `--box-dists [N …]` | Centre distances (bp) of the far-field boxes on each side (default 10000 50000 100000). Any number; sorted automatically; pass none to disable. |
 | `--box-halfwidth N` | Half-width (bp) of each far-field box (default 250 = a 500 bp window). |
+| `--map BED` | Genetic map (`chrom start end cM_start cM_end …`). Switches flank windows and far-field boxes to cM; see [Genetic distance](#genetic-distance-cm-instead-of-bp). |
+| `--flank-cm X` | With `--map`: cM profiled upstream and downstream of each gene (default 0.005). |
+| `--win-cm X` | With `--map`: flank window size in cM (default 0.0005). |
+| `--box-dists-cm [X …]` | With `--map`: centre distances (cM) of the far-field boxes (default 0.01 0.05 0.1); pass none to disable. |
+| `--box-halfwidth-cm X` | With `--map`: half-width (cM) of each far-field box (default 0.00025). |
 | `--output PATH` | Output figure path; extension sets the format, `.pdf`/`.png`/`.svg` (default `flank_metaplot.pdf`). |
 | `--title TEXT` | Plot title. |
 
